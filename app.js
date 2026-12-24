@@ -38,6 +38,14 @@ const SECTOR_KEYS = {
 };
 const POS=["surge","rally","gain","rise","jump","soar","record high","beat","strong","growth","profit rises","upgrade","bullish","outperform","wins","order win","expansion","boost","positive","buyback","dividend","all-time high","hits high","climb"];
 const NEG=["fall","drop","slump","decline","crash","loss","weak","downgrade","bearish","miss","cut","warning","selloff","sell-off","plunge","tumble","concern","risk","inflation rises","rate hike","penalty","probe","fraud","default","hits low","slides"];
+const ALGO_VERSION="v2";
+// v2 calibration from v1 grades: moves were ~4x too large (MAE ~2pp, in-range 2-6.5%),
+// so predicted move = score*0.55 capped at 0.65%, and the neutral band widens to 0.16.
+// Weak v1 sectors are shrunk (not inverted: samples are small/overlapping).
+const SECTOR_CAL={"IT & Software":0.45,"PSU Banks":0.45,"Private Banks":0.65,"Realty":0.65,"NBFC & Finance":0.75,"Aviation & Travel":1,"Energy & Power":0.9};
+const SOURCE_W={"Business Standard":1,"Economic Times":1,"Livemint":0.95,"Hindu BusinessLine":0.95,"NDTV Profit":0.9,"Business Today":0.85,"Google News":0.7};
+const CATALYST=["order win","wins order","contract","guidance","earnings","results","profit","revenue","upgrade","downgrade","target price","buyback","dividend","stake","acquisition","merger","approval","launch","expansion","capex","deal","partnership","q1","q2","q3","q4","fy26","fy27"];
+const DESCRIPTIVE=["sensex","nifty","stock market today","market today","shares fall","shares rise","stocks fall","stocks rise","lead losses","drag","wipeout","crashes","falls 1","falls 0","gains today","close higher","close lower","opening bell","pre-open","live updates"];
 const MARKET_KEYS=["nifty","sensex","stock","share","market","nse","bse","rupee","sebi","rbi","inflation","gdp","fii","dii"];
 
 // Indian market hours (IST): Mon-Fri 09:15-15:30, excluding known holidays below.
@@ -75,11 +83,12 @@ function saneClosedCompanies(companies,forceClosed=false){
  if(MARKET.open&&!forceClosed)return companies;
  // Centre closed-market scores so broad overnight news cannot label all 120 the same way.
  const mean=companies.reduce((a,c)=>a+(c.score||0),0)/companies.length;
- return companies.map(c=>{const score=Math.max(-1,Math.min(1,((c.score||0)-mean)*0.7));const move=score*2.2;
-  return {...c,score,move,impact:Math.round(Math.abs(score)*85),direction:score>0.08?"rise":score<-0.08?"fall":"neutral",predicted:c.price?c.price*(1+move/100):null}}).sort((a,b)=>b.impact-a.impact);
+ return companies.map(c=>{const score=Math.max(-1,Math.min(1,((c.score||0)-mean)*0.7));const move=Math.max(-0.65,Math.min(0.65,score*0.55));
+  return {...c,score,move,impact:Math.round(Math.abs(score)*85),direction:score>0.16?"rise":score<-0.16?"fall":"neutral",predicted:c.price?c.price*(1+move/100):null}}).sort((a,b)=>b.impact-a.impact);
 }
 if(typeof module!=="undefined")module.exports={marketState,nextOpenLabel,saneClosedCompanies};
-let state={headlines:SNAPSHOT.headlines,companies:saneClosedCompanies(SNAPSHOT.companies),sectors:SNAPSHOT.sectors,mood:SNAPSHOT.mood,updated:null,prices:{},status:`Showing saved board from ${SNAPSHOT.asOf} · fetching ${MARKET.open?"live":"latest"} data…`,live:false};
+function recalibrateV2(companies){return companies.map(c=>{let score=(c.score||0)*(SECTOR_CAL[c.sector]??0.85)*0.7;const move=Math.max(-0.65,Math.min(0.65,score*0.55));return {...c,score,move,impact:Math.round(Math.abs(score)*85),direction:score>0.16?"rise":score<-0.16?"fall":"neutral",predicted:c.price?c.price*(1+move/100):null}}).sort((a,b)=>b.impact-a.impact)}
+let state={headlines:SNAPSHOT.headlines,companies:saneClosedCompanies(recalibrateV2(SNAPSHOT.companies)),sectors:SNAPSHOT.sectors,mood:SNAPSHOT.mood,updated:null,prices:{},status:`Showing saved board from ${SNAPSHOT.asOf} · fetching ${MARKET.open?"live":"latest"} data…`,live:false};
 let livePrices=null, feedPool=[], feedsDone=0, feedsOk=0, refreshing=false;
 const $=s=>document.querySelector(s);
 function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
@@ -105,12 +114,31 @@ async function fetchFeed([source,url]){
 }
 async function mapLimit(items,limit,fn){const out=new Array(items.length);let i=0;await Promise.all(Array.from({length:Math.min(limit,items.length)},async()=>{while(i<items.length){const k=i++;out[k]=await fn(items[k])}}));return out}
 function scoreHeadline(h){
- const t=" "+h.title.toLowerCase()+" ";
- let sent=0;POS.forEach(w=>{if(t.includes(w))sent+=1});NEG.forEach(w=>{if(t.includes(w))sent-=1});
+ const raw=h.title.toLowerCase(); const t=" "+raw+" ";
+ const words=raw.replace(/[^a-z0-9% ]/g," ").split(/\s+/);
+ let sent=0;
+ const negated=i=>words.slice(Math.max(0,i-3),i).some(w=>["no","not","never","without","denies","deny"].includes(w));
+ POS.forEach(w=>{const i=words.indexOf(w.split(" ")[0]); if(t.includes(w))sent+=negated(i)?-1:1});
+ NEG.forEach(w=>{const i=words.indexOf(w.split(" ")[0]); if(t.includes(w))sent+=negated(i)?1:-1});
+ sent=Math.max(-2.5,Math.min(2.5,sent));
+ const ageH=h.pub?Math.max(0,(Date.now()-h.pub)/3600e3):12;
+ const recency=Math.pow(0.5,ageH/1.5); // 90-minute half-life: stale news is priced in
+ const descriptive=DESCRIPTIVE.some(k=>t.includes(k));
+ const catalyst=CATALYST.some(k=>t.includes(k));
+ // Headlines merely reporting today's move are mostly priced in (v1's core failure);
+ // forward catalysts (orders/results/guidance/policy) keep full weight.
+ let weight=(SOURCE_W[h.source]||0.8)*(0.25+0.75*recency)*(descriptive&&!catalyst?0.18:1)*(catalyst?1.35:1);
+ if(ageH>12)weight*=0.35;
+ const namedTickers=UNIVERSE.filter(c=>c.name.length>4&&raw.includes(c.name.split(" (")[0].toLowerCase())).map(c=>c.ticker);
  const impacts=[];
- for(const [sector,keys] of Object.entries(SECTOR_KEYS)){if(keys.some(k=>t.includes(k)))impacts.push({sector,score:Math.max(-1,Math.min(1,sent*0.45|| (MARKET_KEYS.some(k=>t.includes(k))?0:0)))})}
- if(!impacts.length&&MARKET_KEYS.some(k=>t.includes(k))){const m=Math.max(-0.6,Math.min(0.6,sent*0.3));Object.keys(SECTOR_KEYS).forEach(sector=>impacts.push({sector,score:m,broad:true}))}
- h.sentiment=sent;h.impacts=impacts;return h;
+ for(const [sector,keys] of Object.entries(SECTOR_KEYS)){
+   if(keys.some(k=>t.includes(k)))impacts.push({sector,score:Math.max(-1,Math.min(1,sent*0.4)),weight});
+ }
+ if(!impacts.length&&MARKET_KEYS.some(k=>t.includes(k))&&catalyst){
+   const m=Math.max(-0.5,Math.min(0.5,sent*0.25));
+   Object.keys(SECTOR_KEYS).forEach(sector=>impacts.push({sector,score:m,weight:weight*0.5,broad:true}));
+ }
+ h.sentiment=sent;h.impacts=impacts;h.weight=weight;h.namedTickers=namedTickers;h.catalyst=catalyst;return h;
 }
 const TV_ALIAS={"BAJAJ-AUTO":"BAJAJ_AUTO","SPICEJET":"BSE:SPICEJET"};
 const YAHOO_ALIAS={"M&M":"M%26M.NS","BAJAJ-AUTO":"BAJAJ-AUTO.NS"};
@@ -153,22 +181,39 @@ async function fetchPrices(){
 }
 function buildBoard(pool,prices){
  const seen=new Set();pool=pool.filter(h=>h.pub&&h.pub<=Date.now()+2*3600e3&&Date.now()-h.pub<36*3600e3)
-  .filter(h=>{const k=h.title.toLowerCase().slice(0,80);if(seen.has(k))return false;seen.add(k);return true})
+  .filter(h=>{const k=h.title.toLowerCase().replace(/[^a-z0-9 ]/g,"").split(/\s+/).filter(w=>w.length>3).slice(0,8).sort().join(" ");if(seen.has(k))return false;seen.add(k);return true})
   .sort((a,b)=>(b.pub||0)-(a.pub||0));
  const relevant=pool.filter(h=>{const t=h.title.toLowerCase();return MARKET_KEYS.some(k=>t.includes(k))||Object.values(SECTOR_KEYS).flat().some(k=>t.includes(k))});
  let picked=[];const used=new Set();const perSource={};
- for(const h of [...pool.slice(0,6),...relevant]){if(picked.length>=20)break;const k=h.title.toLowerCase().slice(0,80);if(used.has(k))continue;if((perSource[h.source]||0)>=5&&picked.length>=8)continue;used.add(k);perSource[h.source]=(perSource[h.source]||0)+1;picked.push(scoreHeadline({...h}))}
+ for(const h of [...pool.slice(0,6),...relevant]){if(picked.length>=30)break;const k=h.title.toLowerCase().slice(0,80);if(used.has(k))continue;if((perSource[h.source]||0)>=5&&picked.length>=8)continue;used.add(k);perSource[h.source]=(perSource[h.source]||0)+1;picked.push(scoreHeadline({...h}))}
  picked.sort((a,b)=>(b.pub||0)-(a.pub||0));
- const sectorScore={},sectorCount={};
- picked.forEach((h,i)=>{const w=1/(1+i*0.12);h.impacts.forEach(im=>{sectorScore[im.sector]=(sectorScore[im.sector]||0)+im.score*w;sectorCount[im.sector]=(sectorCount[im.sector]||0)+1})});
- Object.keys(sectorScore).forEach(x=>{sectorScore[x]=Math.max(-1,Math.min(1,sectorScore[x]/Math.max(1,Math.sqrt(sectorCount[x]))))});
+ const sectorScore={},sectorCount={},sectorSources={},namedScore={},namedCount={};
+ picked.forEach(h=>{h.impacts.forEach(im=>{
+   sectorScore[im.sector]=(sectorScore[im.sector]||0)+im.score*(im.weight??1);
+   sectorCount[im.sector]=(sectorCount[im.sector]||0)+1;
+   (sectorSources[im.sector]=sectorSources[im.sector]||new Set()).add(h.source);
+ });
+ (h.namedTickers||[]).forEach(tk=>{namedScore[tk]=(namedScore[tk]||0)+Math.max(-1,Math.min(1,h.sentiment*0.45))*(h.weight??1);namedCount[tk]=(namedCount[tk]||0)+1});
+ });
+ Object.keys(sectorScore).forEach(x=>{
+   // Require corroboration: single-source sector signals are halved.
+   const corr=(sectorSources[x]?.size||0)>=2?1:0.5;
+   sectorScore[x]=Math.max(-1,Math.min(1,sectorScore[x]/Math.max(1,Math.sqrt(sectorCount[x]))*corr*(SECTOR_CAL[x]??0.85)));
+ });
  const snapByTicker={};SNAPSHOT.companies.forEach(c=>snapByTicker[c.ticker]=c);
  let companies=UNIVERSE.map(c=>{
-  const named=picked.some(h=>h.title.toLowerCase().includes(c.name.split(" ")[0].toLowerCase())&&c.name.length>4);
-  const score=Math.max(-1,Math.min(1,(sectorScore[c.sector]||0)*(c.exposure||0.85)*(named?1.25:1)));
-  const p=(prices&&prices[c.ticker])||snapByTicker[c.ticker]||{};
-  const price=p.price??null;const move=score*2.2;
-  return {...c,score,impact:Math.round(Math.abs(score)*85),direction:score>0.08?"rise":score<-0.08?"fall":"neutral",price,change:p.change??null,predicted:price?price*(1+move/100):null,move,named};
+   const named=!!namedCount[c.ticker];
+   // Company-specific news dominates; sector spillover is deliberately weaker.
+   let score=(sectorScore[c.sector]||0)*(c.exposure||0.85)*0.55
+     +Math.max(-1,Math.min(1,(namedScore[c.ticker]||0)/Math.max(1,Math.sqrt(namedCount[c.ticker]||1))))*0.9;
+   const p=(prices&&prices[c.ticker])||snapByTicker[c.ticker]||{};
+   const price=p.price??null, change=p.change??null;
+   // Priced-in guard: if the stock already moved strongly in the call's direction
+   // today, much of the news is in the price — dampen rather than chase it.
+   if(change!=null&&score*change>0){const a=Math.abs(change);score*=a>1.8?0.45:a>0.8?0.65:0.85}
+   score=Math.max(-1,Math.min(1,score));
+   const move=Math.max(-0.65,Math.min(0.65,score*0.55));
+   return {...c,score,impact:Math.round(Math.abs(score)*85),direction:score>0.16?"rise":score<-0.16?"fall":"neutral",price,change,predicted:price?price*(1+move/100):null,move,named};
  }).sort((a,b)=>b.impact-a.impact);
  companies=saneClosedCompanies(companies);
   return {headlines:picked,companies,sectors:Object.keys(SECTOR_KEYS).map(x=>({sector:x,score:sectorScore[x]||0,count:sectorCount[x]||0})).sort((a,b)=>Math.abs(b.score)-Math.abs(a.score)),mood:companies.reduce((a,c)=>a+c.score,0)/companies.length,poolCount:pool.length,newest:picked[0]?.pub};
