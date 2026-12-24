@@ -79,6 +79,11 @@ function marketState(now=new Date()){
   label:open?"Market open · live until 3:30 PM IST":pre?`Pre-market · market opens today at 9:15 AM IST`:holiday?`Market closed (holiday) · next open ${nextOpenLabel(now)}`:`Market closed · next open ${nextOpenLabel(now)}`};
 }
 let MARKET=marketState();
+// Impact is a DISPLAY-ONLY relative ranking strength, 0-100: 100 = strongest
+// |score| on the current board, others proportional. It is NOT a probability,
+// confidence, accuracy or expected move; score/direction/move are unchanged.
+function relativeImpact(score,maxAbs){return maxAbs>0?Math.round(100*Math.abs(score||0)/maxAbs):0}
+function applyRelativeImpact(companies){const maxAbs=Math.max(0,...companies.map(c=>Math.abs(c.score||0)));return companies.map(c=>({...c,impact:relativeImpact(c.score,maxAbs)})).sort((a,b)=>b.impact-a.impact)}
 function saneClosedCompanies(companies,forceClosed=false){
  if(MARKET.open&&!forceClosed)return companies;
  // Closed/pre-market recalibration (24 Dec): v2 triple shrinkage (sector spillover
@@ -100,13 +105,13 @@ function saneClosedCompanies(companies,forceClosed=false){
  // the strongest relative signal is meaningful (>=0.03).
  let band=Math.max(0.018,Math.min(0.045,0.6*std));
  if(maxAbs>=0.03)band=Math.min(band,0.7*maxAbs);
- return companies.map((c,i)=>{const score=Math.max(-1,Math.min(1,centred[i]));
+ return applyRelativeImpact(companies.map((c,i)=>{const score=Math.max(-1,Math.min(1,centred[i]));
   const move=Math.max(-0.45,Math.min(0.45,score*0.55));
   const direction=score>band?"rise":score<-band?"fall":"neutral";
   const strength=Math.abs(score)>=0.10?"strong":"weak";
-  return {...c,score,move,band,strength,impact:Math.round(Math.abs(score)*85),direction,predicted:c.price?c.price*(1+move/100):null}}).sort((a,b)=>b.impact-a.impact);
+  return {...c,score,move,band,strength,direction,predicted:c.price?c.price*(1+move/100):null}}));
 }
-function recalibrateV2(companies){return companies.map(c=>{let score=(c.score||0)*(SECTOR_CAL[c.sector]??0.85)*0.7;const move=Math.max(-0.65,Math.min(0.65,score*0.55));return {...c,score,move,impact:Math.round(Math.abs(score)*85),direction:score>0.16?"rise":score<-0.16?"fall":"neutral",predicted:c.price?c.price*(1+move/100):null}}).sort((a,b)=>b.impact-a.impact)}
+function recalibrateV2(companies){return applyRelativeImpact(companies.map(c=>{let score=(c.score||0)*(SECTOR_CAL[c.sector]??0.85)*0.7;const move=Math.max(-0.65,Math.min(0.65,score*0.55));return {...c,score,move,direction:score>0.16?"rise":score<-0.16?"fall":"neutral",predicted:c.price?c.price*(1+move/100):null}}))}
 let state={headlines:SNAPSHOT.headlines,companies:saneClosedCompanies(recalibrateV2(SNAPSHOT.companies)),sectors:SNAPSHOT.sectors,mood:SNAPSHOT.mood,updated:null,prices:{},status:`Showing saved board from ${SNAPSHOT.asOf} · fetching ${MARKET.open?"live":"latest"} data…`,live:false};
 let livePrices=null, feedPool=[], feedsDone=0, feedsOk=0, refreshing=false;
 const $=s=>document.querySelector(s);
@@ -232,9 +237,9 @@ function buildBoard(pool,prices){
    if(change!=null&&score*change>0){const a=Math.abs(change);score*=a>1.8?0.45:a>0.8?0.65:0.85}
    score=Math.max(-1,Math.min(1,score));
    const move=Math.max(-0.65,Math.min(0.65,score*0.55));
-   return {...c,score,impact:Math.round(Math.abs(score)*85),direction:score>0.16?"rise":score<-0.16?"fall":"neutral",strength:Math.abs(score)>=0.32?"strong":"weak",price,change,predicted:price?price*(1+move/100):null,move,named};
- }).sort((a,b)=>b.impact-a.impact);
- companies=saneClosedCompanies(companies);
+   return {...c,score,direction:score>0.16?"rise":score<-0.16?"fall":"neutral",strength:Math.abs(score)>=0.32?"strong":"weak",price,change,predicted:price?price*(1+move/100):null,move,named};
+ });
+ companies=MARKET.open?applyRelativeImpact(companies):saneClosedCompanies(companies);
   return {headlines:picked,companies,sectors:Object.keys(SECTOR_KEYS).map(x=>({sector:x,score:sectorScore[x]||0,count:sectorCount[x]||0})).sort((a,b)=>Math.abs(b.score)-Math.abs(a.score)),mood:companies.reduce((a,c)=>a+c.score,0)/companies.length,poolCount:pool.length,newest:picked[0]?.pub};
 }
 function progress(msg){state.status=msg;renderStatus();const el=$("#progress");if(el)el.textContent=msg}
@@ -282,7 +287,7 @@ function render(){
  $("#headlines").innerHTML=state.headlines.map(h=>`<li><a href="${esc(h.url)}" target="_blank" rel="noopener">${esc(h.title)}</a><small>${esc(h.source)} · ${h.pub?new Date(h.pub).toLocaleString("en-IN",{timeZone:"Asia/Kolkata",hour:"numeric",minute:"2-digit"})+" IST · "+ago(h.pub):""}</small></li>`).join("");
  const q=($("#q").value||"").toLowerCase(),sec=$("#sectorFilter").value;
  const rows=state.companies.filter(c=>(!sec||c.sector===sec)&&(!q||(c.name+" "+c.ticker).toLowerCase().includes(q)));
- $("#tbody").innerHTML=rows.map((c,i)=>`<tr><td>${i+1}</td><td><b>${esc(c.name)}</b><small>${esc(c.ticker)}${c.named?" · named in news":""}</small></td><td>${esc(c.sector)}</td><td><span class="badge ${c.direction}">${c.direction}${!MARKET.open&&c.direction!=="neutral"?" · "+(c.strength||"weak"):""}</span></td><td>${fmt(c.price)}<small class="${c.change>=0?"up":"down"}">${c.change==null?"":(c.change>=0?"+":"")+c.change.toFixed(2)+"%"}</small></td><td class="${c.direction==="rise"?"up":c.direction==="fall"?"down":""}"><b>${fmt(c.predicted)}</b><small>${c.move>=0?"+":""}${c.move.toFixed(2)}% est.</small></td><td><div class="bar"><i style="width:${c.impact}%"></i></div>${c.impact}</td></tr>`).join("");
+ $("#tbody").innerHTML=rows.map((c,i)=>`<tr><td>${i+1}</td><td><b>${esc(c.name)}</b><small>${esc(c.ticker)}${c.named?" · named in news":""}</small></td><td>${esc(c.sector)}</td><td><span class="badge ${c.direction}">${c.direction}${!MARKET.open&&c.direction!=="neutral"?" · "+(c.strength||"weak"):""}</span></td><td>${fmt(c.price)}<small class="${c.change>=0?"up":"down"}">${c.change==null?"":(c.change>=0?"+":"")+c.change.toFixed(2)+"%"}</small></td><td class="${c.direction==="rise"?"up":c.direction==="fall"?"down":""}"><b>${fmt(c.predicted)}</b><small>${c.move>=0?"+":""}${c.move.toFixed(2)}% est.</small></td><td><div class="bar"><i style="width:${relativeImpact(c.score,maxAbs)}%"></i></div>${relativeImpact(c.score,maxAbs)}</td></tr>`).join("");
 }
 document.addEventListener("DOMContentLoaded",()=>{
  $("#sectorFilter").innerHTML='<option value="">All sectors</option>'+Object.keys(SECTOR_KEYS).map(s=>`<option>${s}</option>`).join("");
@@ -292,4 +297,4 @@ document.addEventListener("DOMContentLoaded",()=>{
  refresh();setInterval(refresh,5*60*1000);
 });
 
-if(typeof module!=="undefined")module.exports={marketState,nextOpenLabel,saneClosedCompanies,buildBoard,FEEDS};
+if(typeof module!=="undefined")module.exports={marketState,nextOpenLabel,saneClosedCompanies,buildBoard,relativeImpact,applyRelativeImpact,FEEDS};
