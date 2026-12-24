@@ -91,11 +91,19 @@ function saneClosedCompanies(companies,forceClosed=false){
  const mean=companies.reduce((a,c)=>a+(c.score||0),0)/companies.length;
  const centred=companies.map(c=>(c.score||0)-mean);
  const std=Math.sqrt(centred.reduce((a,x)=>a+x*x,0)/Math.max(1,centred.length));
- const band=Math.max(0.02,Math.min(0.16,1.05*std));
+ const maxAbs=Math.max(0,...centred.map(x=>Math.abs(x)));
+ // Band must sit INSIDE the score distribution: 1.05*std (previous fix) can
+ // exceed maxAbs on broad/bimodal boards, giving 0/120/0 live on 24 Dec
+ // (sectors Realty +0.13 / Energy -0.11 -> company scores only ~+/-0.065
+ // after x0.55 spillover). Use 0.6*std capped at 0.045, floored at 0.018 so
+ // genuinely tiny signals stay neutral, and never above 70% of maxAbs when
+ // the strongest relative signal is meaningful (>=0.03).
+ let band=Math.max(0.018,Math.min(0.045,0.6*std));
+ if(maxAbs>=0.03)band=Math.min(band,0.7*maxAbs);
  return companies.map((c,i)=>{const score=Math.max(-1,Math.min(1,centred[i]));
   const move=Math.max(-0.45,Math.min(0.45,score*0.55));
   const direction=score>band?"rise":score<-band?"fall":"neutral";
-  const strength=Math.abs(score)>=2*band?"strong":"weak";
+  const strength=Math.abs(score)>=0.10?"strong":"weak";
   return {...c,score,move,band,strength,impact:Math.round(Math.abs(score)*85),direction,predicted:c.price?c.price*(1+move/100):null}}).sort((a,b)=>b.impact-a.impact);
 }
 function recalibrateV2(companies){return companies.map(c=>{let score=(c.score||0)*(SECTOR_CAL[c.sector]??0.85)*0.7;const move=Math.max(-0.65,Math.min(0.65,score*0.55));return {...c,score,move,impact:Math.round(Math.abs(score)*85),direction:score>0.16?"rise":score<-0.16?"fall":"neutral",predicted:c.price?c.price*(1+move/100):null}}).sort((a,b)=>b.impact-a.impact)}
@@ -269,7 +277,7 @@ function render(){
  const r=state.companies.filter(c=>c.direction==="rise").length,f=state.companies.filter(c=>c.direction==="fall").length,n=120-r-f;
  const maxAbs=Math.max(0,...state.companies.map(c=>Math.abs(c.score||0)));
  const signalLabel=MARKET.open?"":(maxAbs>=0.16?" · strong next-session signals":" · weak next-session signals (relative ranking, small moves)");
- $("#mood").textContent=(MARKET.open?"":"Next-session sentiment · ")+(state.mood>0.05?"Bullish":state.mood<-0.05?"Bearish":"Neutral")+" "+state.mood.toFixed(3)+` · ${r} rise · ${n} neutral · ${f} fall`+signalLabel;
+ $("#mood").textContent=(MARKET.open?"":"Next-session sentiment · ")+(state.mood>0.05?"Bullish":state.mood<-0.05?"Bearish":"Neutral")+" "+state.mood.toFixed(3)+` · ${r} rise · ${n} neutral · ${f} fall`+(MARKET.open?"":` · band ±${(state.companies[0]?.band||0).toFixed(3)}`)+signalLabel;
  $("#sectors").innerHTML=state.sectors.map(s=>`<div class="sector"><span>${esc(s.sector)}</span><b class="${s.score>0.05?"up":s.score<-0.05?"down":""}">${s.score>0?"+":""}${s.score.toFixed(2)}</b><small>${s.count} headlines</small></div>`).join("");
  $("#headlines").innerHTML=state.headlines.map(h=>`<li><a href="${esc(h.url)}" target="_blank" rel="noopener">${esc(h.title)}</a><small>${esc(h.source)} · ${h.pub?new Date(h.pub).toLocaleString("en-IN",{timeZone:"Asia/Kolkata",hour:"numeric",minute:"2-digit"})+" IST · "+ago(h.pub):""}</small></li>`).join("");
  const q=($("#q").value||"").toLowerCase(),sec=$("#sectorFilter").value;

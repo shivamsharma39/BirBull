@@ -1,5 +1,5 @@
 <!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>BirBull — Indian stock headline sentiment</title><meta http-equiv="Cache-Control" content="no-cache"><link rel="stylesheet" href="style.css?v=20261224c"></head><body>
+<title>BirBull — Indian stock headline sentiment</title><meta http-equiv="Cache-Control" content="no-cache"><link rel="stylesheet" href="style.css?v=20261224d"></head><body>
 <header><h1>🐂 BirBull <small>algorithm v2</small></h1><p id="intro">Live Indian market headlines → sector sentiment → ranked calls for 120 NSE companies. Auto-refreshes every 5 minutes in your browser.</p>
 <p id="marketState" class="marketstate">Checking market hours…</p><p id="mood" class="mood">Loading saved board…</p><p id="progress" class="progress">Showing saved board instantly · fetching live data…</p><p><span id="updated"></span> · <span id="status">Loading…</span> <button id="refresh">Refresh now</button></p>
 <div class="warn"><b>Prototype — not financial advice.</b> Calls are sentiment estimates from headlines. Algorithm <b>v2</b> (24 Dec 2026) recalibrates after weak v1 grades: <b>37.6%</b> direction at close (626 calls), <b>45.1%</b> at +1 hour, predicted moves far too large. v2 shrinks moves, widens the neutral band, down-weights already-priced-in market-move headlines and requires corroboration — but v2 is <b>unproven</b> until graded. Do not trade on this.</div></header>
@@ -8,5 +8,5 @@
 <div class="controls"><input id="q" placeholder="Search company / ticker"><select id="sectorFilter"></select></div>
 <div class="tablewrap"><table><thead><tr><th>#</th><th>Company</th><th>Sector</th><th id="callHead">Call</th><th id="priceHead">Current price</th><th id="predHead">Predicted price</th><th>Impact</th></tr></thead><tbody id="tbody"></tbody></table></div></section>
 <section><h2>Latest headlines (newest first)</h2><ol id="headlines"></ol></section>
-<footer>Sources: Indian publisher RSS feeds (CNBC-TV18, Economic Times, Livemint, Business Standard, BusinessLine, NDTV Profit, Google News & more) fetched live in your browser; prices via TradingView scanner. No data leaves your browser except requests to those sources.</footer>
-<script src="app.js?v=20261224c"></script></body></html>
+<footer>Sources: Indian publisher RSS feeds (CNBC-TV18, Economic Times, Livemint, Business Standard, BusinessLine, NDTV Profit, Google News & more) fetched live in your browser; prices via TradingView scanner. No data leaves your browser except requests to those sources. Build 20261224d.</footer>
+<script src="app.js?v=20261224d"></script></body></html>
