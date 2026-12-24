@@ -1,0 +1,20 @@
+{
+ "prices_symbols": [
+  "NIFTY",
+  "BANKNIFTY",
+  "SENSEX",
+  "INFY",
+  "TCS",
+  "HDFCBANK",
+  "SBIN",
+  "RELIANCE",
+  "INDIGO",
+  "DLF",
+  "TATASTEEL",
+  "SUNPHARMA",
+  "MARUTI"
+ ],
+ "days": 1235,
+ "sharp_days": 241,
+ "gdelt_days_cached": 241
+}
