@@ -39,7 +39,47 @@ const SECTOR_KEYS = {
 const POS=["surge","rally","gain","rise","jump","soar","record high","beat","strong","growth","profit rises","upgrade","bullish","outperform","wins","order win","expansion","boost","positive","buyback","dividend","all-time high","hits high","climb"];
 const NEG=["fall","drop","slump","decline","crash","loss","weak","downgrade","bearish","miss","cut","warning","selloff","sell-off","plunge","tumble","concern","risk","inflation rises","rate hike","penalty","probe","fraud","default","hits low","slides"];
 const MARKET_KEYS=["nifty","sensex","stock","share","market","nse","bse","rupee","sebi","rbi","inflation","gdp","fii","dii"];
-let state={headlines:SNAPSHOT.headlines,companies:SNAPSHOT.companies,sectors:SNAPSHOT.sectors,mood:SNAPSHOT.mood,updated:null,prices:{},status:`Showing saved board from ${SNAPSHOT.asOf} · fetching live data…`,live:false};
+
+// Indian market hours (IST): Mon-Fri 09:15-15:30, excluding known holidays below.
+const MARKET_HOLIDAYS=new Set(["2026-12-25"]);
+function istParts(date=new Date()){
+ const parts=new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Kolkata",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hourCycle:"h23",weekday:"short"}).formatToParts(date);
+ const o={};parts.forEach(x=>o[x.type]=x.value);
+ return {date:`${o.year}-${o.month}-${o.day}`,weekday:o.weekday,minutes:(+o.hour)*60+(+o.minute)};
+}
+function isTradingDay(dateStr,weekday){return !["Sat","Sun"].includes(weekday)&&!MARKET_HOLIDAYS.has(dateStr)}
+function nextOpenLabel(from=new Date()){
+ // Step in IST calendar days using a UTC-noon anchor for the IST date.
+ const start=istParts(from);let d=new Date(start.date+"T12:00:00Z");
+ for(let i=0;i<14;i++){
+  const ds=d.toISOString().slice(0,10),wd=["Sun","Mon","Tue","Wed","Thu","Fri","Sat"][d.getUTCDay()];
+  const wdShort=wd;
+  if(isTradingDay(ds,wdShort)&&(i>0||start.minutes<9*60+15)){
+   const label=d.toLocaleDateString("en-IN",{timeZone:"UTC",weekday:"short",day:"numeric",month:"short"});
+   return `${label}, 9:15 AM IST`;
+  }
+  d=new Date(d.getTime()+86400000);
+ }
+ return "next trading day, 9:15 AM IST";
+}
+function marketState(now=new Date()){
+ const p=istParts(now),trading=isTradingDay(p.date,p.weekday),mins=p.minutes;
+ const open=trading&&mins>=9*60+15&&mins<15*60+30;
+ const pre=trading&&mins<9*60+15;
+ const holiday=MARKET_HOLIDAYS.has(p.date);
+ return {open,pre,holiday,nextOpen:nextOpenLabel(now),
+  label:open?"Market open · live until 3:30 PM IST":pre?`Pre-market · market opens today at 9:15 AM IST`:holiday?`Market closed (holiday) · next open ${nextOpenLabel(now)}`:`Market closed · next open ${nextOpenLabel(now)}`};
+}
+let MARKET=marketState();
+function saneClosedCompanies(companies,forceClosed=false){
+ if(MARKET.open&&!forceClosed)return companies;
+ // Centre closed-market scores so broad overnight news cannot label all 120 the same way.
+ const mean=companies.reduce((a,c)=>a+(c.score||0),0)/companies.length;
+ return companies.map(c=>{const score=Math.max(-1,Math.min(1,((c.score||0)-mean)*0.7));const move=score*2.2;
+  return {...c,score,move,impact:Math.round(Math.abs(score)*85),direction:score>0.08?"rise":score<-0.08?"fall":"neutral",predicted:c.price?c.price*(1+move/100):null}}).sort((a,b)=>b.impact-a.impact);
+}
+if(typeof module!=="undefined")module.exports={marketState,nextOpenLabel,saneClosedCompanies};
+let state={headlines:SNAPSHOT.headlines,companies:saneClosedCompanies(SNAPSHOT.companies),sectors:SNAPSHOT.sectors,mood:SNAPSHOT.mood,updated:null,prices:{},status:`Showing saved board from ${SNAPSHOT.asOf} · fetching ${MARKET.open?"live":"latest"} data…`,live:false};
 let livePrices=null, feedPool=[], feedsDone=0, feedsOk=0, refreshing=false;
 const $=s=>document.querySelector(s);
 function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
@@ -123,37 +163,38 @@ function buildBoard(pool,prices){
  picked.forEach((h,i)=>{const w=1/(1+i*0.12);h.impacts.forEach(im=>{sectorScore[im.sector]=(sectorScore[im.sector]||0)+im.score*w;sectorCount[im.sector]=(sectorCount[im.sector]||0)+1})});
  Object.keys(sectorScore).forEach(x=>{sectorScore[x]=Math.max(-1,Math.min(1,sectorScore[x]/Math.max(1,Math.sqrt(sectorCount[x]))))});
  const snapByTicker={};SNAPSHOT.companies.forEach(c=>snapByTicker[c.ticker]=c);
- const companies=UNIVERSE.map(c=>{
+ let companies=UNIVERSE.map(c=>{
   const named=picked.some(h=>h.title.toLowerCase().includes(c.name.split(" ")[0].toLowerCase())&&c.name.length>4);
   const score=Math.max(-1,Math.min(1,(sectorScore[c.sector]||0)*(c.exposure||0.85)*(named?1.25:1)));
   const p=(prices&&prices[c.ticker])||snapByTicker[c.ticker]||{};
   const price=p.price??null;const move=score*2.2;
   return {...c,score,impact:Math.round(Math.abs(score)*85),direction:score>0.08?"rise":score<-0.08?"fall":"neutral",price,change:p.change??null,predicted:price?price*(1+move/100):null,move,named};
  }).sort((a,b)=>b.impact-a.impact);
- return {headlines:picked,companies,sectors:Object.keys(SECTOR_KEYS).map(x=>({sector:x,score:sectorScore[x]||0,count:sectorCount[x]||0})).sort((a,b)=>Math.abs(b.score)-Math.abs(a.score)),mood:companies.reduce((a,c)=>a+c.score,0)/companies.length,poolCount:pool.length,newest:picked[0]?.pub};
+ companies=saneClosedCompanies(companies);
+  return {headlines:picked,companies,sectors:Object.keys(SECTOR_KEYS).map(x=>({sector:x,score:sectorScore[x]||0,count:sectorCount[x]||0})).sort((a,b)=>Math.abs(b.score)-Math.abs(a.score)),mood:companies.reduce((a,c)=>a+c.score,0)/companies.length,poolCount:pool.length,newest:picked[0]?.pub};
 }
 function progress(msg){state.status=msg;renderStatus();const el=$("#progress");if(el)el.textContent=msg}
 async function refresh(){
  if(refreshing)return;refreshing=true;
  feedPool=[];feedsDone=0;feedsOk=0;
- progress(`Live update: contacting ${FEEDS.length} news feeds + prices… (saved board below stays until live data lands)`);
+ progress(`${MARKET.open?"Live":"Latest headlines"} update: contacting ${FEEDS.length} news feeds + prices… (saved board below stays until live data lands)`);
  const pricePromise=fetchPrices().then(p=>{if(Object.keys(p).length){livePrices=p;
    // prices landed first: update prices on whatever board is showing
    state.companies=state.companies.map(c=>{const q=p[c.ticker];if(!q)return c;return {...c,price:q.price,change:q.change,predicted:q.price*(1+c.move/100)}});
-   render();progress(`Prices live (${Object.keys(p).length}/120) · headlines ${feedsDone}/${FEEDS.length} feeds…`)}
+   render();progress(`${MARKET.open?"Prices live":"Last-close prices"} (${Object.keys(p).length}/120) · headlines ${feedsDone}/${FEEDS.length} feeds…`)}
   return p}).catch(()=>null);
- let partialTimer=setTimeout(()=>{if(feedPool.length>=10&&!state.live){const b=buildBoard(feedPool,livePrices);Object.assign(state,b,{updated:new Date(),live:true});render();progress(`Live (partial): ${b.poolCount} headlines so far · ${feedsDone}/${FEEDS.length} feeds · updating…`)}},4000);
+ let partialTimer=setTimeout(()=>{if(feedPool.length>=10&&!state.live){const b=buildBoard(feedPool,livePrices);Object.assign(state,b,{updated:new Date(),live:true});render();progress(`${MARKET.open?"Live":"Latest"} (partial): ${b.poolCount} headlines so far · ${feedsDone}/${FEEDS.length} feeds · updating…`)}},4000);
  const feedPromises=FEEDS.map(f=>fetchFeed(f).then(items=>{feedsDone++;if(items.length){feedsOk++;feedPool.push(...items)}
-   progress(`Live update: ${feedsDone}/${FEEDS.length} feeds checked (${feedsOk} OK, ${feedPool.length} headlines)${livePrices?` · ${Object.keys(livePrices).length}/120 priced`:" · prices loading…"}`);
+   progress(`${MARKET.open?"Live":"Latest headlines"} update: ${feedsDone}/${FEEDS.length} feeds checked (${feedsOk} OK, ${feedPool.length} headlines)${livePrices?` · ${Object.keys(livePrices).length}/120 priced`:" · prices loading…"}`);
    if(feedPool.length>=20){const b=buildBoard(feedPool,livePrices);Object.assign(state,b,{updated:new Date(),live:true});render()}
   }).catch(()=>{feedsDone++}));
  // Hard deadline: render whatever we have by 12s, never leave user staring at a spinner.
  await Promise.race([Promise.allSettled([...feedPromises,pricePromise]),new Promise(r=>setTimeout(r,12000))]);
  clearTimeout(partialTimer);
  if(feedPool.length){const b=buildBoard(feedPool,livePrices);Object.assign(state,b,{updated:new Date(),live:true});
-  state.status=`Live · ${b.poolCount} headlines from ${feedsOk}/${FEEDS.length} feeds · newest ${b.newest?new Date(b.newest).toLocaleString("en-IN",{timeZone:"Asia/Kolkata",hour:"numeric",minute:"2-digit"})+" IST":"—"} · ${livePrices?Object.keys(livePrices).length:state.companies.filter(c=>c.price).length}/120 priced`;
+  state.status=`${MARKET.open?"Live":"Market closed · next-session sentiment"} · ${b.poolCount} headlines from ${feedsOk}/${FEEDS.length} feeds · newest ${b.newest?new Date(b.newest).toLocaleString("en-IN",{timeZone:"Asia/Kolkata",hour:"numeric",minute:"2-digit"})+" IST":"—"} · ${livePrices?Object.keys(livePrices).length:state.companies.filter(c=>c.price).length}/120 priced`;
  }else{
-  state.status=`Live feeds unreachable on this network — showing saved board from ${SNAPSHOT.asOf}. Retrying in 5 min, or tap Refresh now.`;
+  state.status=`Feeds unreachable on this network — showing saved board from ${SNAPSHOT.asOf}. Retrying in 5 min, or tap Refresh now.`;
  }
  render();refreshing=false;
 }
@@ -161,10 +202,16 @@ function fmt(n){return n==null?"—":"₹"+Number(n).toLocaleString("en-IN",{max
 function ago(ts){if(!ts)return"";const m=Math.max(0,Math.round((Date.now()-ts)/60000));return m<60?m+"m ago":Math.floor(m/60)+"h "+(m%60)+"m ago"}
 function renderStatus(){$("#status").textContent=state.status}
 function render(){
- renderStatus();
+ MARKET=marketState();renderStatus();
+ const ms=$("#marketState");if(ms){ms.textContent=(MARKET.open?"🟢 ":"🌙 ")+MARKET.label+(MARKET.open?"":` · Prices are last close; calls are next-session sentiment, not live predictions.`);ms.classList.toggle("closed",!MARKET.open)}
+ const ph=$("#priceHead"),pr=$("#predHead"),ch=$("#callHead"),intro=$("#intro");
+ if(ph)ph.textContent=MARKET.open?"Current price":"Last close";
+ if(pr)pr.textContent=MARKET.open?"Predicted price":"Next-session estimate";
+ if(ch)ch.textContent=MARKET.open?"Call":"Next-session call";
+ if(intro)intro.textContent=MARKET.open?"Live Indian market headlines → sector sentiment → ranked calls for 120 NSE companies. Auto-refreshes every 5 minutes in your browser.":"Indian market headlines → sector sentiment → next-session calls for 120 NSE companies. Headlines refresh every 5 minutes; prices shown are last close while the market is closed.";
  $("#updated").textContent=state.updated?("Updated "+state.updated.toLocaleString("en-IN",{timeZone:"Asia/Kolkata"})+" IST"):("Saved board · "+SNAPSHOT.asOf);
  const r=state.companies.filter(c=>c.direction==="rise").length,f=state.companies.filter(c=>c.direction==="fall").length,n=120-r-f;
- $("#mood").textContent=(state.mood>0.05?"Bullish":state.mood<-0.05?"Bearish":"Neutral")+" "+state.mood.toFixed(3)+` · ${r} rise · ${n} neutral · ${f} fall`;
+ $("#mood").textContent=(MARKET.open?"":"Next-session sentiment · ")+(state.mood>0.05?"Bullish":state.mood<-0.05?"Bearish":"Neutral")+" "+state.mood.toFixed(3)+` · ${r} rise · ${n} neutral · ${f} fall`;
  $("#sectors").innerHTML=state.sectors.map(s=>`<div class="sector"><span>${esc(s.sector)}</span><b class="${s.score>0.05?"up":s.score<-0.05?"down":""}">${s.score>0?"+":""}${s.score.toFixed(2)}</b><small>${s.count} headlines</small></div>`).join("");
  $("#headlines").innerHTML=state.headlines.map(h=>`<li><a href="${esc(h.url)}" target="_blank" rel="noopener">${esc(h.title)}</a><small>${esc(h.source)} · ${h.pub?new Date(h.pub).toLocaleString("en-IN",{timeZone:"Asia/Kolkata",hour:"numeric",minute:"2-digit"})+" IST · "+ago(h.pub):""}</small></li>`).join("");
  const q=($("#q").value||"").toLowerCase(),sec=$("#sectorFilter").value;
