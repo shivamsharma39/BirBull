@@ -81,12 +81,23 @@ function marketState(now=new Date()){
 let MARKET=marketState();
 function saneClosedCompanies(companies,forceClosed=false){
  if(MARKET.open&&!forceClosed)return companies;
- // Centre closed-market scores so broad overnight news cannot label all 120 the same way.
+ // Closed/pre-market recalibration (24 Dec): v2 triple shrinkage (sector spillover
+ // x0.55, centring x0.7, neutral band 0.16) stacked so no score could cross into
+ // rise/fall (0/120/0). Centre to remove broad overnight drift, but do NOT shrink
+ // again; instead set the neutral band from the board's own dispersion, so the
+ // strongest RELATIVE signals show as rise/fall while moves stay small/honest.
+ // If dispersion is genuinely tiny, the floor band keeps everything neutral and
+ // the board is labelled weak — calls are never forced.
  const mean=companies.reduce((a,c)=>a+(c.score||0),0)/companies.length;
- return companies.map(c=>{const score=Math.max(-1,Math.min(1,((c.score||0)-mean)*0.7));const move=Math.max(-0.65,Math.min(0.65,score*0.55));
-  return {...c,score,move,impact:Math.round(Math.abs(score)*85),direction:score>0.16?"rise":score<-0.16?"fall":"neutral",predicted:c.price?c.price*(1+move/100):null}}).sort((a,b)=>b.impact-a.impact);
+ const centred=companies.map(c=>(c.score||0)-mean);
+ const std=Math.sqrt(centred.reduce((a,x)=>a+x*x,0)/Math.max(1,centred.length));
+ const band=Math.max(0.02,Math.min(0.16,1.05*std));
+ return companies.map((c,i)=>{const score=Math.max(-1,Math.min(1,centred[i]));
+  const move=Math.max(-0.45,Math.min(0.45,score*0.55));
+  const direction=score>band?"rise":score<-band?"fall":"neutral";
+  const strength=Math.abs(score)>=2*band?"strong":"weak";
+  return {...c,score,move,band,strength,impact:Math.round(Math.abs(score)*85),direction,predicted:c.price?c.price*(1+move/100):null}}).sort((a,b)=>b.impact-a.impact);
 }
-if(typeof module!=="undefined")module.exports={marketState,nextOpenLabel,saneClosedCompanies};
 function recalibrateV2(companies){return companies.map(c=>{let score=(c.score||0)*(SECTOR_CAL[c.sector]??0.85)*0.7;const move=Math.max(-0.65,Math.min(0.65,score*0.55));return {...c,score,move,impact:Math.round(Math.abs(score)*85),direction:score>0.16?"rise":score<-0.16?"fall":"neutral",predicted:c.price?c.price*(1+move/100):null}}).sort((a,b)=>b.impact-a.impact)}
 let state={headlines:SNAPSHOT.headlines,companies:saneClosedCompanies(recalibrateV2(SNAPSHOT.companies)),sectors:SNAPSHOT.sectors,mood:SNAPSHOT.mood,updated:null,prices:{},status:`Showing saved board from ${SNAPSHOT.asOf} · fetching ${MARKET.open?"live":"latest"} data…`,live:false};
 let livePrices=null, feedPool=[], feedsDone=0, feedsOk=0, refreshing=false;
@@ -213,7 +224,7 @@ function buildBoard(pool,prices){
    if(change!=null&&score*change>0){const a=Math.abs(change);score*=a>1.8?0.45:a>0.8?0.65:0.85}
    score=Math.max(-1,Math.min(1,score));
    const move=Math.max(-0.65,Math.min(0.65,score*0.55));
-   return {...c,score,impact:Math.round(Math.abs(score)*85),direction:score>0.16?"rise":score<-0.16?"fall":"neutral",price,change,predicted:price?price*(1+move/100):null,move,named};
+   return {...c,score,impact:Math.round(Math.abs(score)*85),direction:score>0.16?"rise":score<-0.16?"fall":"neutral",strength:Math.abs(score)>=0.32?"strong":"weak",price,change,predicted:price?price*(1+move/100):null,move,named};
  }).sort((a,b)=>b.impact-a.impact);
  companies=saneClosedCompanies(companies);
   return {headlines:picked,companies,sectors:Object.keys(SECTOR_KEYS).map(x=>({sector:x,score:sectorScore[x]||0,count:sectorCount[x]||0})).sort((a,b)=>Math.abs(b.score)-Math.abs(a.score)),mood:companies.reduce((a,c)=>a+c.score,0)/companies.length,poolCount:pool.length,newest:picked[0]?.pub};
@@ -256,12 +267,14 @@ function render(){
  if(intro)intro.textContent=MARKET.open?"Live Indian market headlines → sector sentiment → ranked calls for 120 NSE companies. Auto-refreshes every 5 minutes in your browser.":"Indian market headlines → sector sentiment → next-session calls for 120 NSE companies. Headlines refresh every 5 minutes; prices shown are last close while the market is closed.";
  $("#updated").textContent=state.updated?("Updated "+state.updated.toLocaleString("en-IN",{timeZone:"Asia/Kolkata"})+" IST"):("Saved board · "+SNAPSHOT.asOf);
  const r=state.companies.filter(c=>c.direction==="rise").length,f=state.companies.filter(c=>c.direction==="fall").length,n=120-r-f;
- $("#mood").textContent=(MARKET.open?"":"Next-session sentiment · ")+(state.mood>0.05?"Bullish":state.mood<-0.05?"Bearish":"Neutral")+" "+state.mood.toFixed(3)+` · ${r} rise · ${n} neutral · ${f} fall`;
+ const maxAbs=Math.max(0,...state.companies.map(c=>Math.abs(c.score||0)));
+ const signalLabel=MARKET.open?"":(maxAbs>=0.16?" · strong next-session signals":" · weak next-session signals (relative ranking, small moves)");
+ $("#mood").textContent=(MARKET.open?"":"Next-session sentiment · ")+(state.mood>0.05?"Bullish":state.mood<-0.05?"Bearish":"Neutral")+" "+state.mood.toFixed(3)+` · ${r} rise · ${n} neutral · ${f} fall`+signalLabel;
  $("#sectors").innerHTML=state.sectors.map(s=>`<div class="sector"><span>${esc(s.sector)}</span><b class="${s.score>0.05?"up":s.score<-0.05?"down":""}">${s.score>0?"+":""}${s.score.toFixed(2)}</b><small>${s.count} headlines</small></div>`).join("");
  $("#headlines").innerHTML=state.headlines.map(h=>`<li><a href="${esc(h.url)}" target="_blank" rel="noopener">${esc(h.title)}</a><small>${esc(h.source)} · ${h.pub?new Date(h.pub).toLocaleString("en-IN",{timeZone:"Asia/Kolkata",hour:"numeric",minute:"2-digit"})+" IST · "+ago(h.pub):""}</small></li>`).join("");
  const q=($("#q").value||"").toLowerCase(),sec=$("#sectorFilter").value;
  const rows=state.companies.filter(c=>(!sec||c.sector===sec)&&(!q||(c.name+" "+c.ticker).toLowerCase().includes(q)));
- $("#tbody").innerHTML=rows.map((c,i)=>`<tr><td>${i+1}</td><td><b>${esc(c.name)}</b><small>${esc(c.ticker)}${c.named?" · named in news":""}</small></td><td>${esc(c.sector)}</td><td><span class="badge ${c.direction}">${c.direction}</span></td><td>${fmt(c.price)}<small class="${c.change>=0?"up":"down"}">${c.change==null?"":(c.change>=0?"+":"")+c.change.toFixed(2)+"%"}</small></td><td class="${c.direction==="rise"?"up":c.direction==="fall"?"down":""}"><b>${fmt(c.predicted)}</b><small>${c.move>=0?"+":""}${c.move.toFixed(2)}% est.</small></td><td><div class="bar"><i style="width:${c.impact}%"></i></div>${c.impact}</td></tr>`).join("");
+ $("#tbody").innerHTML=rows.map((c,i)=>`<tr><td>${i+1}</td><td><b>${esc(c.name)}</b><small>${esc(c.ticker)}${c.named?" · named in news":""}</small></td><td>${esc(c.sector)}</td><td><span class="badge ${c.direction}">${c.direction}${!MARKET.open&&c.direction!=="neutral"?" · "+(c.strength||"weak"):""}</span></td><td>${fmt(c.price)}<small class="${c.change>=0?"up":"down"}">${c.change==null?"":(c.change>=0?"+":"")+c.change.toFixed(2)+"%"}</small></td><td class="${c.direction==="rise"?"up":c.direction==="fall"?"down":""}"><b>${fmt(c.predicted)}</b><small>${c.move>=0?"+":""}${c.move.toFixed(2)}% est.</small></td><td><div class="bar"><i style="width:${c.impact}%"></i></div>${c.impact}</td></tr>`).join("");
 }
 document.addEventListener("DOMContentLoaded",()=>{
  $("#sectorFilter").innerHTML='<option value="">All sectors</option>'+Object.keys(SECTOR_KEYS).map(s=>`<option>${s}</option>`).join("");
@@ -270,3 +283,5 @@ document.addEventListener("DOMContentLoaded",()=>{
  render(); // instant: saved board first, live data replaces it progressively
  refresh();setInterval(refresh,5*60*1000);
 });
+
+if(typeof module!=="undefined")module.exports={marketState,nextOpenLabel,saneClosedCompanies,buildBoard,FEEDS};
