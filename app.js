@@ -38,12 +38,12 @@ const SECTOR_KEYS = {
 };
 const POS=["surge","rally","gain","rise","jump","soar","record high","beat","strong","growth","profit rises","upgrade","bullish","outperform","wins","order win","expansion","boost","positive","buyback","dividend","all-time high","hits high","climb"];
 const NEG=["fall","drop","slump","decline","crash","loss","weak","downgrade","bearish","miss","cut","warning","selloff","sell-off","plunge","tumble","concern","risk","inflation rises","rate hike","penalty","probe","fraud","default","hits low","slides"];
-const ALGO_VERSION="v2";
+const ALGO_VERSION="v3";
 // v2 calibration from v1 grades: moves were ~4x too large (MAE ~2pp, in-range 2-6.5%),
 // so predicted move = score*0.55 capped at 0.65%, and the neutral band widens to 0.16.
 // Weak v1 sectors are shrunk (not inverted: samples are small/overlapping).
 const SECTOR_CAL={"IT & Software":0.45,"PSU Banks":0.45,"Private Banks":0.65,"Realty":0.65,"NBFC & Finance":0.75,"Aviation & Travel":1,"Energy & Power":0.9};
-const SOURCE_W={"Business Standard":1,"Economic Times":1,"Livemint":0.95,"Hindu BusinessLine":0.95,"NDTV Profit":0.9,"Business Today":0.85,"Google News":0.7};
+const SOURCE_W={"Business Standard":1,"Economic Times":1,"Livemint":0.95,"Hindu BusinessLine":0.95,"NDTV Profit":0.9,"Business Today":0.85,"Indian Express":0.75,"Hindustan Times":0.7,"Firstpost":0.65,"News18":0.6,"ABP Live":0.6,"Google News":0.55}; // aggregators/general news down-weighted: duplicates + weaker market relevance
 const CATALYST=["order win","wins order","contract","guidance","earnings","results","profit","revenue","upgrade","downgrade","target price","buyback","dividend","stake","acquisition","merger","approval","launch","expansion","capex","deal","partnership","q1","q2","q3","q4","fy26","fy27"];
 const DESCRIPTIVE=["sensex","nifty","stock market today","market today","shares fall","shares rise","stocks fall","stocks rise","lead losses","drag","wipeout","crashes","falls 1","falls 0","gains today","close higher","close lower","opening bell","pre-open","live updates"];
 const MARKET_KEYS=["nifty","sensex","stock","share","market","nse","bse","rupee","sebi","rbi","inflation","gdp","fii","dii"];
@@ -94,7 +94,7 @@ function saneClosedCompanies(companies,forceClosed=false){
  // If dispersion is genuinely tiny, the floor band keeps everything neutral and
  // the board is labelled weak — calls are never forced.
  const mean=companies.reduce((a,c)=>a+(c.score||0),0)/companies.length;
- const centred=companies.map(c=>(c.score||0)-mean);
+ const centred=companies.map(c=>(c.score||0)-0.7*mean); // keep 30% broad mood, rank mostly relative
  const std=Math.sqrt(centred.reduce((a,x)=>a+x*x,0)/Math.max(1,centred.length));
  const maxAbs=Math.max(0,...centred.map(x=>Math.abs(x)));
  // Band must sit INSIDE the score distribution: 1.05*std (previous fix) can
@@ -146,13 +146,15 @@ function scoreHeadline(h){
  NEG.forEach(w=>{const i=words.indexOf(w.split(" ")[0]); if(t.includes(w))sent+=negated(i)?1:-1});
  sent=Math.max(-2.5,Math.min(2.5,sent));
  const ageH=h.pub?Math.max(0,(Date.now()-h.pub)/3600e3):12;
- const recency=Math.pow(0.5,ageH/1.5); // 90-minute half-life: stale news is priced in
  const descriptive=DESCRIPTIVE.some(k=>t.includes(k));
  const catalyst=CATALYST.some(k=>t.includes(k));
+ const recency=Math.pow(0.5,ageH/(catalyst&&!descriptive?3:descriptive?0.75:1.5)); // catalysts persist, descriptive priced-in fast
  // Headlines merely reporting today's move are mostly priced in (v1's core failure);
  // forward catalysts (orders/results/guidance/policy) keep full weight.
- let weight=(SOURCE_W[h.source]||0.8)*(0.25+0.75*recency)*(descriptive&&!catalyst?0.18:1)*(catalyst?1.35:1);
- if(ageH>12)weight*=0.35;
+ let weight=(SOURCE_W[h.source]||0.7)*(0.15+0.85*recency)*(descriptive&&!catalyst?0.15:1)*(catalyst?1.3:1);
+ if(/\b(may|could|likely|expected to|seen|buzz|rumou?r)\b/.test(raw))weight*=0.65; // uncertainty
+ if(raw.includes("?")||/\b(opinion|view:|should you|buy or sell)\b/.test(raw))weight*=0.55; // opinion/question
+ if(ageH>6)weight*=0.5; if(ageH>12)weight*=0.35;
  const namedTickers=UNIVERSE.filter(c=>c.name.length>4&&raw.includes(c.name.split(" (")[0].toLowerCase())).map(c=>c.ticker);
  const impacts=[];
  for(const [sector,keys] of Object.entries(SECTOR_KEYS)){
@@ -205,11 +207,11 @@ async function fetchPrices(){
 }
 function buildBoard(pool,prices){
  const seen=new Set();pool=pool.filter(h=>h.pub&&h.pub<=Date.now()+2*3600e3&&Date.now()-h.pub<36*3600e3)
-  .filter(h=>{const k=h.title.toLowerCase().replace(/[^a-z0-9 ]/g,"").split(/\s+/).filter(w=>w.length>3).slice(0,8).sort().join(" ");if(seen.has(k))return false;seen.add(k);return true})
+  .filter(h=>{const k=h.title.toLowerCase().replace(/[^a-z0-9 ]/g,"").split(/\s+/).filter(w=>w.length>3).slice(0,6).sort().join(" ");if(seen.has(k))return false;seen.add(k);return true})
   .sort((a,b)=>(b.pub||0)-(a.pub||0));
  const relevant=pool.filter(h=>{const t=h.title.toLowerCase();return MARKET_KEYS.some(k=>t.includes(k))||Object.values(SECTOR_KEYS).flat().some(k=>t.includes(k))});
  let picked=[];const used=new Set();const perSource={};
- for(const h of [...pool.slice(0,6),...relevant]){if(picked.length>=30)break;const k=h.title.toLowerCase().slice(0,80);if(used.has(k))continue;if((perSource[h.source]||0)>=5&&picked.length>=8)continue;used.add(k);perSource[h.source]=(perSource[h.source]||0)+1;picked.push(scoreHeadline({...h}))}
+ for(const h of relevant){if(picked.length>=40)break;const k=h.title.toLowerCase().slice(0,80);if(used.has(k))continue;if((perSource[h.source]||0)>=4)continue;used.add(k);perSource[h.source]=(perSource[h.source]||0)+1;picked.push(scoreHeadline({...h}))}
  picked.sort((a,b)=>(b.pub||0)-(a.pub||0));
  const sectorScore={},sectorCount={},sectorSources={},namedScore={},namedCount={};
  picked.forEach(h=>{h.impacts.forEach(im=>{
@@ -221,20 +223,24 @@ function buildBoard(pool,prices){
  });
  Object.keys(sectorScore).forEach(x=>{
    // Require corroboration: single-source sector signals are halved.
-   const corr=(sectorSources[x]?.size||0)>=2?1:0.5;
+   const corr=(sectorSources[x]?.size||0)>=3?1:(sectorSources[x]?.size||0)>=2?0.8:0.4;
    sectorScore[x]=Math.max(-1,Math.min(1,sectorScore[x]/Math.max(1,Math.sqrt(sectorCount[x]))*corr*(SECTOR_CAL[x]??0.85)));
  });
  const snapByTicker={};SNAPSHOT.companies.forEach(c=>snapByTicker[c.ticker]=c);
  let companies=UNIVERSE.map(c=>{
    const named=!!namedCount[c.ticker];
    // Company-specific news dominates; sector spillover is deliberately weaker.
-   let score=(sectorScore[c.sector]||0)*(c.exposure||0.85)*0.55
-     +Math.max(-1,Math.min(1,(namedScore[c.ticker]||0)/Math.max(1,Math.sqrt(namedCount[c.ticker]||1))))*0.9;
+   const sectorPart=(sectorScore[c.sector]||0)*(c.exposure||0.85)*0.45;
+   const namedPart=Math.max(-1,Math.min(1,(namedScore[c.ticker]||0)/Math.max(1,Math.sqrt(namedCount[c.ticker]||1))))*0.9;
+   let score=sectorPart+namedPart;
+   if(namedPart&&sectorPart&&Math.sign(namedPart)!==Math.sign(sectorPart))score*=0.75; // disagreement = lower confidence
+   if(namedPart&&sectorPart&&Math.sign(namedPart)===Math.sign(sectorPart))score*=1.1; // corroboration
    const p=(prices&&prices[c.ticker])||snapByTicker[c.ticker]||{};
    const price=p.price??null, change=p.change??null;
    // Priced-in guard: if the stock already moved strongly in the call's direction
    // today, much of the news is in the price — dampen rather than chase it.
-   if(change!=null&&score*change>0){const a=Math.abs(change);score*=a>1.8?0.45:a>0.8?0.65:0.85}
+   if(change!=null&&score*change>0){const a=Math.abs(change);score*=a>2.5?0.35:a>1.5?0.5:a>0.8?0.65:a>0.4?0.85:1}
+   if(change!=null&&Math.abs(change)>3.5)score*=0.7; // extreme move: volatility/reversal risk, dampen not flip
    score=Math.max(-1,Math.min(1,score));
    const move=Math.max(-0.65,Math.min(0.65,score*0.55));
    return {...c,score,direction:score>0.16?"rise":score<-0.16?"fall":"neutral",strength:Math.abs(score)>=0.32?"strong":"weak",price,change,predicted:price?price*(1+move/100):null,move,named};
