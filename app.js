@@ -103,11 +103,11 @@ function saneClosedCompanies(companies,forceClosed=false){
  // after x0.55 spillover). Use 0.6*std capped at 0.045, floored at 0.018 so
  // genuinely tiny signals stay neutral, and never above 70% of maxAbs when
  // the strongest relative signal is meaningful (>=0.03).
- let band=Math.max(0.018,Math.min(0.045,0.6*std));
+ let band=0;
  if(maxAbs>=0.03)band=Math.min(band,0.7*maxAbs);
  return applyRelativeImpact(companies.map((c,i)=>{const score=Math.max(-1,Math.min(1,centred[i]));
-  const move=Math.max(-0.45,Math.min(0.45,score*0.55));
-  const direction=score>band?"rise":score<-band?"fall":"neutral";
+  let move=Math.max(-0.45,Math.min(0.45,score*0.55)); if(Math.abs(move)<0.01)move=(score>=0?0.01:-0.01);
+  const direction=score>=0?"rise":"fall";
   const strength=Math.abs(score)>=0.10?"strong":"weak";
   return {...c,score,move,band,strength,direction,predicted:c.price?c.price*(1+move/100):null}}));
 }
@@ -239,7 +239,7 @@ function buildBoard(pool,prices){
    const move=Math.max(-0.65,Math.min(0.65,score*0.55));
    return {...c,score,direction:score>0.16?"rise":score<-0.16?"fall":"neutral",strength:Math.abs(score)>=0.32?"strong":"weak",price,change,predicted:price?price*(1+move/100):null,move,named};
  });
- companies=MARKET.open?applyRelativeImpact(companies):saneClosedCompanies(companies);
+ companies=saneClosedCompanies(companies);
   return {headlines:picked,companies,sectors:Object.keys(SECTOR_KEYS).map(x=>({sector:x,score:sectorScore[x]||0,count:sectorCount[x]||0})).sort((a,b)=>Math.abs(b.score)-Math.abs(a.score)),mood:companies.reduce((a,c)=>a+c.score,0)/companies.length,poolCount:pool.length,newest:picked[0]?.pub};
 }
 function progress(msg){state.status=msg;renderStatus();const el=$("#progress");if(el)el.textContent=msg}
