@@ -85,7 +85,7 @@ let MARKET=marketState();
 function relativeImpact(score,maxAbs){return maxAbs>0?Math.round(100*Math.abs(score||0)/maxAbs):0}
 function applyRelativeImpact(companies){const maxAbs=Math.max(0,...companies.map(c=>Math.abs(c.score||0)));return companies.map(c=>({...c,impact:relativeImpact(c.score,maxAbs)})).sort((a,b)=>b.impact-a.impact)}
 function saneClosedCompanies(companies,forceClosed=false){
- if(MARKET.open&&!forceClosed)return companies;
+ // all-120 live predictions
  // Closed/pre-market recalibration (24 Dec): v2 triple shrinkage (sector spillover
  // x0.55, centring x0.7, neutral band 0.16) stacked so no score could cross into
  // rise/fall (0/120/0). Centre to remove broad overnight drift, but do NOT shrink
