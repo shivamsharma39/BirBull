@@ -246,7 +246,7 @@ function buildBoard(pool,prices){
    return {...c,score,direction:score>0.16?"rise":score<-0.16?"fall":"neutral",strength:Math.abs(score)>=0.32?"strong":"weak",price,change,predicted:price?price*(1+move/100):null,move,named};
  });
  companies=saneClosedCompanies(companies);
-  return {headlines:picked,companies,sectors:Object.keys(SECTOR_KEYS).map(x=>({sector:x,score:sectorScore[x]||0,count:sectorCount[x]||0})).sort((a,b)=>Math.abs(b.score)-Math.abs(a.score)),mood:companies.reduce((a,c)=>a+c.score,0)/companies.length,poolCount:pool.length,newest:picked[0]?.pub};
+  return {headlines:picked,companies,sectors:Object.keys(SECTOR_KEYS).map(x=>({sector:x,score:sectorScore[x]||0,count:sectorCount[x]||0,sources:sectorSources[x]?.size||0})).sort((a,b)=>Math.abs(b.score)-Math.abs(a.score)),mood:companies.reduce((a,c)=>a+c.score,0)/companies.length,poolCount:pool.length,newest:picked[0]?.pub};
 }
 function progress(msg){state.status=msg;renderStatus();const el=$("#progress");if(el)el.textContent=msg}
 async function refresh(){
@@ -272,10 +272,87 @@ async function refresh(){
  }else{
   state.fallback=true;state.status=`Feeds unreachable on this network — showing saved board from ${SNAPSHOT.asOf}. Retrying in 5 min, or tap Refresh now.`;
  }
- state.settled=true;render();refreshing=false;
+ state.settled=true;
+ if(feedPool.length&&livePrices){try{recordCalls(state.companies);gradeCalls(livePrices)}catch(e){}}
+ render();renderAccuracy();refreshing=false;
 }
 function fmt(n){return n==null?"—":"₹"+Number(n).toLocaleString("en-IN",{maximumFractionDigits:2,minimumFractionDigits:2})}
 function ago(ts){if(!ts)return"";const m=Math.max(0,Math.round((Date.now()-ts)/60000));return m<60?m+"m ago":Math.floor(m/60)+"h "+(m%60)+"m ago"}
+
+// ---- In-BirBull auto-tracking (localStorage, this browser only) ----
+// On each settled refresh, record top-25 calls; grade them automatically when
+// later prices arrive. No server: history lives in the visitor's browser and
+// can be exported as JSON. Grading windows prevent stale-price misgrading:
+// a horizon is graded only while the current price still represents that
+// horizon (e.g. after close, before next open); otherwise marked "missed".
+const TRACK_KEY="birbull.tracker.v1",TRACK_CAP=2000,TRACK_TOP=25;
+const HORIZONS=["h1","nextClose","s1","s5"];
+const HORIZON_LABEL={h1:"+1 hour",nextClose:"Next close",s1:"+1 session",s5:"+5 sessions"};
+function istDateStr(ts){return istParts(new Date(ts)).date}
+function istTs(dateStr,h,m){const[y,mo,d]=dateStr.split("-").map(Number);return Date.UTC(y,mo-1,d,h-5,m-30)} // IST=UTC+5:30
+function addTradingDays(dateStr,n){let d=new Date(dateStr+"T12:00:00Z"),added=0;
+ while(added<n){d=new Date(d.getTime()+86400000);const ds=d.toISOString().slice(0,10),wd=["Sun","Mon","Tue","Wed","Thu","Fri","Sat"][d.getUTCDay()];
+  if(isTradingDay(ds,wd))added++;}
+ return d.toISOString().slice(0,10)}
+function horizonWindow(call,h){
+ const day=istDateStr(call.ts);
+ if(h==="h1")return{due:call.ts+3600e3,until:call.ts+4*3600e3};
+ // nextClose = 15:30 IST on call day if called before close on a trading day, else next trading day's close
+ const p=istParts(new Date(call.ts));
+ const closeDay=(isTradingDay(day,p.weekday)&&p.minutes<15*60+30)?day:addTradingDays(day,1);
+ const dueDay=h==="nextClose"?closeDay:addTradingDays(closeDay,h==="s1"?1:5);
+ return{due:istTs(dueDay,15,30),until:istTs(addTradingDays(dueDay,1),9,15)}; // grade while price = that close
+}
+function loadTracker(){try{const j=JSON.parse(localStorage.getItem(TRACK_KEY)||"null");if(j&&Array.isArray(j.calls))return j}catch(e){}return{calls:[]}}
+function saveTracker(t){try{localStorage.setItem(TRACK_KEY,JSON.stringify(t))}catch(e){}}
+function pruneTracker(t){if(t.calls.length<=TRACK_CAP)return;
+ const done=t.calls.filter(c=>HORIZONS.every(h=>c.grades[h])); // drop fully graded/missed oldest first
+ let excess=t.calls.length-TRACK_CAP;const drop=new Set(done.slice(0,excess).map(c=>c.id));
+ t.calls=t.calls.filter(c=>!drop.has(c.id));
+ if(t.calls.length>TRACK_CAP)t.calls=t.calls.slice(t.calls.length-TRACK_CAP);}
+function recordCalls(companies,now=Date.now()){
+ const t=loadTracker();const hour=istDateStr(now)+"T"+String(istParts(new Date(now)).minutes/60|0).padStart(2,"0");
+ const seen=new Set(t.calls.map(c=>c.key));let added=0;
+ companies.filter(c=>c.price!=null).slice(0,TRACK_TOP).forEach(c=>{
+  const key=`${c.ticker}|${c.direction}|${ALGO_VERSION}|${hour}`; // dedupe: same call once per IST hour
+  if(seen.has(key))return;seen.add(key);
+  t.calls.push({id:key+"|"+now,key,ts:now,ticker:c.ticker,name:c.name,sector:c.sector,
+   direction:c.direction,move:+c.move.toFixed(3),price:c.price,impact:c.impact??null,version:ALGO_VERSION,grades:{}});
+  added++;});
+ pruneTracker(t);saveTracker(t);return added;}
+function gradeCalls(prices,now=Date.now()){
+ const t=loadTracker();let changed=0;
+ t.calls.forEach(c=>{HORIZONS.forEach(h=>{if(c.grades[h])return;
+  const{due,until}=horizonWindow(c,h);if(now<due)return;
+  const q=prices&&prices[c.ticker];
+  if(now>until){c.grades[h]={missed:true,due};changed++;return}
+  if(!q||q.price==null)return; // price unavailable: retry next refresh within window
+  const actual=(q.price/c.price-1)*100;
+  c.grades[h]={due,gradedAt:now,price:q.price,actual:+actual.toFixed(3),
+   hit:Math.abs(actual)<0.05?"flat":((actual>0)===(c.direction==="rise")?"hit":"miss"),
+   err:+Math.abs(actual-c.move).toFixed(3),inRange:Math.abs(actual-c.move)<=0.35};changed++;});});
+ if(changed){pruneTracker(t);saveTracker(t)}return changed;}
+function trackerStats(calls){
+ const byH={};HORIZONS.forEach(h=>{const g=calls.map(c=>c.grades[h]).filter(Boolean);
+  const graded=g.filter(x=>!x.missed),hits=graded.filter(x=>x.hit==="hit").length,misses=graded.filter(x=>x.hit==="miss").length;
+  byH[h]={graded:graded.length,missed:g.filter(x=>x.missed).length,pending:calls.length-g.length,
+   dirPct:(hits+misses)?+(100*hits/(hits+misses)).toFixed(1):null,
+   mae:graded.length?+(graded.reduce((a,x)=>a+x.err,0)/graded.length).toFixed(2):null,
+   inRangePct:graded.length?+(100*graded.filter(x=>x.inRange).length/graded.length).toFixed(1):null};});
+ return byH;}
+function renderAccuracy(){
+ const el=document.querySelector("#accuracy");if(!el)return;
+ const t=loadTracker(),versions=[...new Set(t.calls.map(c=>c.version))].sort();
+ if(!t.calls.length){el.innerHTML="<p class=note>No tracked calls yet in this browser. Top-25 calls are recorded automatically on each settled refresh and graded at +1h / next close / +1 / +5 sessions as prices arrive.</p>";return}
+ const row=(label,calls)=>{const st=trackerStats(calls);return `<tr><td><b>${esc(label)}</b><small>${calls.length} recorded</small></td>`+
+  HORIZONS.map(h=>{const x=st[h];return `<td>${x.dirPct==null?"—":x.dirPct+"%"}<small>${x.graded} graded · ${x.pending} pending${x.missed?` · ${x.missed} missed`:""}${x.mae!=null?`<br>MAE ${x.mae}pp · in-range ${x.inRangePct}%`:""}</small></td>`}).join("")+"</tr>"};
+ el.innerHTML=`<div class="tablewrap"><table><thead><tr><th>Version</th>${HORIZONS.map(h=>`<th>${HORIZON_LABEL[h]}</th>`).join("")}</tr></thead><tbody>`+
+  row("All versions",t.calls)+versions.map(v=>row(v,t.calls.filter(c=>c.version===v))).join("")+
+  `</tbody></table></div><p class="note">Direction % excludes flats (|move| &lt;0.05%). In-range = actual within ±0.35pp of predicted. Stored only in this browser (cap ${TRACK_CAP} calls, deduped hourly); horizons missed while the page was closed are marked missed, not graded on stale prices.</p>`;}
+function exportTracker(){
+ const blob=new Blob([JSON.stringify({exportedAt:new Date().toISOString(),...loadTracker()},null,2)],{type:"application/json"});
+ const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="birbull-tracker.json";a.click();URL.revokeObjectURL(a.href);}
+
 function renderStatus(){$("#status").textContent=state.status}
 function render(){
  MARKET=marketState();renderStatus();
@@ -302,7 +379,7 @@ function render(){
  const maxAbs=Math.max(0,...state.companies.map(c=>Math.abs(c.score||0)));
  const signalLabel=MARKET.open?"":(maxAbs>=0.16?" · strong next-session signals":" · weak next-session signals (relative ranking, small moves)");
  $("#mood").textContent=(MARKET.open?"":"Next-session sentiment · ")+(state.mood>0.05?"Bullish":state.mood<-0.05?"Bearish":"Neutral")+" "+state.mood.toFixed(3)+` · ${r} rise · ${n} neutral · ${f} fall`+(MARKET.open?"":` · band ±${(state.companies[0]?.band||0).toFixed(3)}`)+signalLabel;
- $("#sectors").innerHTML=state.sectors.map(s=>`<div class="sector"><span>${esc(s.sector)}</span><b class="${s.score>0.05?"up":s.score<-0.05?"down":""}">${s.score>0?"+":""}${s.score.toFixed(2)}</b><small>${s.count} headlines</small></div>`).join("");
+ $("#sectors").innerHTML=state.sectors.map(s=>{const pts=s.score*100;const label=!s.count?"no headlines":Math.abs(pts)<0.05?"≈0.0 pts (flat)":(pts>0?"+":"")+pts.toFixed(1)+" pts";return `<div class="sector"><span>${esc(s.sector)}</span><b class="${pts>=0.5?"up":pts<=-0.5?"down":""}">${label}</b><small>raw score ${s.score>=0?"+":""}${s.score.toFixed(3)} · ${s.count} headlines · ${s.sources||0} sources</small></div>`}).join("");
  $("#headlines").innerHTML=state.headlines.map(h=>`<li><a href="${esc(h.url)}" target="_blank" rel="noopener">${esc(h.title)}</a><small>${esc(h.source)} · ${h.pub?new Date(h.pub).toLocaleString("en-IN",{timeZone:"Asia/Kolkata",hour:"numeric",minute:"2-digit"})+" IST · "+ago(h.pub):""}</small></li>`).join("");
  const q=($("#q").value||"").toLowerCase(),sec=$("#sectorFilter").value;
  const rows=state.companies.filter(c=>(!sec||c.sector===sec)&&(!q||(c.name+" "+c.ticker).toLowerCase().includes(q)));
@@ -312,8 +389,11 @@ document.addEventListener("DOMContentLoaded",()=>{
  $("#sectorFilter").innerHTML='<option value="">All sectors</option>'+Object.keys(SECTOR_KEYS).map(s=>`<option>${s}</option>`).join("");
  $("#q").addEventListener("input",render);$("#sectorFilter").addEventListener("change",render);
  $("#refresh").addEventListener("click",refresh);
+ const ex=$("#exportTracker");if(ex)ex.addEventListener("click",exportTracker);
+ const cl=$("#clearTracker");if(cl)cl.addEventListener("click",()=>{try{localStorage.removeItem(TRACK_KEY)}catch(e){}renderAccuracy()});
+ renderAccuracy();
  render(); // honest loading state first; live board replaces it (no stale snapshot flash)
  refresh();setInterval(refresh,5*60*1000);
 });
 
-if(typeof module!=="undefined")module.exports={marketState,nextOpenLabel,saneClosedCompanies,buildBoard,relativeImpact,applyRelativeImpact,FEEDS};
+if(typeof module!=="undefined")module.exports={marketState,nextOpenLabel,saneClosedCompanies,buildBoard,relativeImpact,applyRelativeImpact,FEEDS,horizonWindow,trackerStats,addTradingDays};
