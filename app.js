@@ -112,7 +112,7 @@ function saneClosedCompanies(companies,forceClosed=false){
   return {...c,score,move,band,strength,direction,predicted:c.price?c.price*(1+move/100):null}}));
 }
 function recalibrateV2(companies){return applyRelativeImpact(companies.map(c=>{let score=(c.score||0)*(SECTOR_CAL[c.sector]??0.85)*0.7;const move=Math.max(-0.65,Math.min(0.65,score*0.55));return {...c,score,move,direction:score>0.16?"rise":score<-0.16?"fall":"neutral",predicted:c.price?c.price*(1+move/100):null}}))}
-let state={headlines:SNAPSHOT.headlines,companies:saneClosedCompanies(recalibrateV2(SNAPSHOT.companies)),sectors:SNAPSHOT.sectors,mood:SNAPSHOT.mood,updated:null,prices:{},status:`Showing saved board from ${SNAPSHOT.asOf} · fetching ${MARKET.open?"live":"latest"} data…`,live:false};
+let state={headlines:SNAPSHOT.headlines,companies:saneClosedCompanies(recalibrateV2(SNAPSHOT.companies)),sectors:SNAPSHOT.sectors,mood:SNAPSHOT.mood,updated:null,prices:{},status:`Fetching ${MARKET.open?"live":"latest"} data…`,live:false,fallback:false,settled:false};
 let livePrices=null, feedPool=[], feedsDone=0, feedsOk=0, refreshing=false;
 const $=s=>document.querySelector(s);
 function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
@@ -246,7 +246,8 @@ function progress(msg){state.status=msg;renderStatus();const el=$("#progress");i
 async function refresh(){
  if(refreshing)return;refreshing=true;
  feedPool=[];feedsDone=0;feedsOk=0;
- progress(`${MARKET.open?"Live":"Latest headlines"} update: contacting ${FEEDS.length} news feeds + prices… (saved board below stays until live data lands)`);
+ state.settled=false;
+ progress(`${MARKET.open?"Live":"Latest headlines"} update: contacting ${FEEDS.length} news feeds + prices…`);
  const pricePromise=fetchPrices().then(p=>{if(Object.keys(p).length){livePrices=p;
    // prices landed first: update prices on whatever board is showing
    state.companies=state.companies.map(c=>{const q=p[c.ticker];if(!q)return c;return {...c,price:q.price,change:q.change,predicted:q.price*(1+c.move/100)}});
@@ -263,9 +264,9 @@ async function refresh(){
  if(feedPool.length){const b=buildBoard(feedPool,livePrices);Object.assign(state,b,{updated:new Date(),live:true});
   state.status=`${MARKET.open?"Live":"Market closed · next-session sentiment"} · ${b.poolCount} headlines from ${feedsOk}/${FEEDS.length} feeds · newest ${b.newest?new Date(b.newest).toLocaleString("en-IN",{timeZone:"Asia/Kolkata",hour:"numeric",minute:"2-digit"})+" IST":"—"} · ${livePrices?Object.keys(livePrices).length:state.companies.filter(c=>c.price).length}/120 priced`;
  }else{
-  state.status=`Feeds unreachable on this network — showing saved board from ${SNAPSHOT.asOf}. Retrying in 5 min, or tap Refresh now.`;
+  state.fallback=true;state.status=`Feeds unreachable on this network — showing saved board from ${SNAPSHOT.asOf}. Retrying in 5 min, or tap Refresh now.`;
  }
- render();refreshing=false;
+ state.settled=true;render();refreshing=false;
 }
 function fmt(n){return n==null?"—":"₹"+Number(n).toLocaleString("en-IN",{maximumFractionDigits:2,minimumFractionDigits:2})}
 function ago(ts){if(!ts)return"";const m=Math.max(0,Math.round((Date.now()-ts)/60000));return m<60?m+"m ago":Math.floor(m/60)+"h "+(m%60)+"m ago"}
@@ -278,6 +279,18 @@ function render(){
  if(pr)pr.textContent=MARKET.open?"Predicted price":"Next-session estimate";
  if(ch)ch.textContent=MARKET.open?"Call":"Next-session call";
  if(intro)intro.textContent=MARKET.open?"Live Indian market headlines → sector sentiment → ranked calls for 120 NSE companies. Auto-refreshes every 5 minutes in your browser.":"Indian market headlines → sector sentiment → next-session calls for 120 NSE companies. Headlines refresh every 5 minutes; prices shown are last close while the market is closed.";
+ if(state.settled){const pg=$("#progress");if(pg)pg.textContent=state.status}
+ if(!state.live&&!state.fallback){
+  // First paint must not flash the stale saved snapshot (23 Dec board flipping
+  // to live numbers reads as broken to testers). Show an honest loading state
+  // until the first live board lands; snapshot only as unreachable-feeds fallback.
+  $("#updated").textContent="Loading latest board…";
+  $("#mood").textContent="Fetching latest headlines and prices…";
+  $("#sectors").innerHTML='<div class="sector"><span>Loading sector signals…</span></div>';
+  $("#headlines").innerHTML="<li>Loading latest headlines…</li>";
+  $("#tbody").innerHTML='<tr><td colspan="7">Loading 120 companies…</td></tr>';
+  return;
+ }
  $("#updated").textContent=state.updated?("Updated "+state.updated.toLocaleString("en-IN",{timeZone:"Asia/Kolkata"})+" IST"):("Saved board · "+SNAPSHOT.asOf);
  const r=state.companies.filter(c=>c.direction==="rise").length,f=state.companies.filter(c=>c.direction==="fall").length,n=120-r-f;
  const maxAbs=Math.max(0,...state.companies.map(c=>Math.abs(c.score||0)));
@@ -293,7 +306,7 @@ document.addEventListener("DOMContentLoaded",()=>{
  $("#sectorFilter").innerHTML='<option value="">All sectors</option>'+Object.keys(SECTOR_KEYS).map(s=>`<option>${s}</option>`).join("");
  $("#q").addEventListener("input",render);$("#sectorFilter").addEventListener("change",render);
  $("#refresh").addEventListener("click",refresh);
- render(); // instant: saved board first, live data replaces it progressively
+ render(); // honest loading state first; live board replaces it (no stale snapshot flash)
  refresh();setInterval(refresh,5*60*1000);
 });
 
