@@ -106,8 +106,16 @@ function saneClosedCompanies(companies,forceClosed=false){
  let band=0;
  if(maxAbs>=0.03)band=Math.min(band,0.7*maxAbs);
  return applyRelativeImpact(companies.map((c,i)=>{const score=Math.max(-1,Math.min(1,centred[i]));
-  let move=Math.max(-0.45,Math.min(0.45,score*0.55)); if(Math.abs(move)<0.01)move=(score>=0?0.01:-0.01);
-  const direction=score>=0?"rise":"fall";
+  // Inversion guard (31 Dec): ~96 companies can have exactly zero news score.
+  // Centring then gives them all the sign of -0.7*mean, so a mean crossing
+  // zero by a hair flips the whole zero group (24/96 <-> 96/24 on reload).
+  // Near-zero centred scores take direction from the company's own raw news
+  // score, and if that is also zero, from its last-close change (real data,
+  // stable across reloads) instead of the board mean's sign.
+  const dirBasis=Math.abs(score)>=0.002?score:((c.score||0)!==0?c.score:(c.change||0));
+  const direction=dirBasis>=0?"rise":"fall";
+  let move=Math.max(-0.45,Math.min(0.45,score*0.55));
+  if(Math.abs(move)<0.01||(direction==="rise")!==(move>=0))move=(direction==="rise"?0.01:-0.01);
   const strength=Math.abs(score)>=0.10?"strong":"weak";
   return {...c,score,move,band,strength,direction,predicted:c.price?c.price*(1+move/100):null}}));
 }
