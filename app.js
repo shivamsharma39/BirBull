@@ -138,11 +138,17 @@ async function fetchFeed([source,url]){
   async()=>{const j=JSON.parse(await fetchText("https://api.rss2json.com/v1/api.json?rss_url="+encodeURIComponent(url),8000));if(j.status!=="ok")throw new Error(j.status);return (j.items||[]).map(it=>({title:it.title,url:it.link,source,pub:parseDate(it.pubDate)}))},
   async()=>parseRSS(await fetchText(PROXIES[0](bust),8000),source)
  ];
- // Race all routes: first with fresh items wins, so one slow/blocked route never stalls the page.
- try{
-  const items=await Promise.any(attempts.map(a=>a().then(r=>{const f=r.filter(h=>h.title&&h.pub&&Date.now()-h.pub<36*3600e3);if(!f.length)throw new Error("empty");return f})));
-  return items;
- }catch(e){return []}
+ // Sequential fallback, not a race: racing 3 routes x 16 feeds bursts ~48
+ // requests and rss2json throttles the parallel calls (1 Jan 2027: only the
+ // 2 direct-CORS Business Standard feeds landed, rss2json worked standalone,
+ // allorigins was down with 522). One route at a time, rss2json retried once.
+ const fresh=r=>{const f=r.filter(h=>h.title&&h.pub&&Date.now()-h.pub<36*3600e3);if(!f.length)throw new Error("empty");return f};
+ for(let i=0;i<attempts.length;i++){
+  try{return fresh(await attempts[i]())}catch(e){
+   if(i===1){await new Promise(r=>setTimeout(r,2000));try{return fresh(await attempts[i]())}catch(e2){}}
+  }
+ }
+ return []
 }
 async function mapLimit(items,limit,fn){const out=new Array(items.length);let i=0;await Promise.all(Array.from({length:Math.min(limit,items.length)},async()=>{while(i<items.length){const k=i++;out[k]=await fn(items[k])}}));return out}
 function scoreHeadline(h){
@@ -268,12 +274,14 @@ async function refresh(){
    render();progress(`${MARKET.open?"Prices live":"Last-close prices"} (${Object.keys(p).length}/120) · headlines ${feedsDone}/${FEEDS.length} feeds…`)}
   return p}).catch(()=>null);
  let partialTimer=setTimeout(()=>{if(feedPool.length>=10&&!state.live){const b=buildBoard(feedPool,livePrices);Object.assign(state,b,{updated:new Date(),live:true});render();progress(`${MARKET.open?"Live":"Latest"} (partial): ${b.poolCount} headlines so far · ${feedsDone}/${FEEDS.length} feeds · updating…`)}},4000);
- const feedPromises=FEEDS.map(f=>fetchFeed(f).then(items=>{feedsDone++;if(items.length){feedsOk++;feedPool.push(...items)}
+  let feedGate=0;const feedWaiters=[];
+ const gatedFetch=async f=>{while(feedGate>=4)await new Promise(r=>feedWaiters.push(r));feedGate++;try{return await fetchFeed(f)}finally{feedGate--;const w=feedWaiters.shift();if(w)w()}};
+ const feedPromises=FEEDS.map(f=>gatedFetch(f).then(items=>{feedsDone++;if(items.length){feedsOk++;feedPool.push(...items)}
    progress(`${MARKET.open?"Live":"Latest headlines"} update: ${feedsDone}/${FEEDS.length} feeds checked (${feedsOk} OK, ${feedPool.length} headlines)${livePrices?` · ${Object.keys(livePrices).length}/120 priced`:" · prices loading…"}`);
    if(feedPool.length>=20){const b=buildBoard(feedPool,livePrices);Object.assign(state,b,{updated:new Date(),live:true});render()}
   }).catch(()=>{feedsDone++}));
- // Hard deadline: render whatever we have by 12s, never leave user staring at a spinner.
- await Promise.race([Promise.allSettled([...feedPromises,pricePromise]),new Promise(r=>setTimeout(r,12000))]);
+ // Hard deadline: render whatever we have by 25s (partial board shows from 4s), never leave user staring at a spinner.
+ await Promise.race([Promise.allSettled([...feedPromises,pricePromise]),new Promise(r=>setTimeout(r,25000))]);
  clearTimeout(partialTimer);
  if(feedPool.length){const b=buildBoard(feedPool,livePrices);Object.assign(state,b,{updated:new Date(),live:true});
   state.status=`${MARKET.open?"Live":"Market closed · next-session sentiment"} · ${b.poolCount} headlines from ${feedsOk}/${FEEDS.length} feeds · newest ${b.newest?new Date(b.newest).toLocaleString("en-IN",{timeZone:"Asia/Kolkata",hour:"numeric",minute:"2-digit"})+" IST":"—"} · ${livePrices?Object.keys(livePrices).length:state.companies.filter(c=>c.price).length}/120 priced`;
