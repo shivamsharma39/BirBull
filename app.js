@@ -273,14 +273,14 @@ async function refresh(){
    state.companies=state.companies.map(c=>{const q=p[c.ticker];if(!q)return c;return {...c,price:q.price,change:q.change,predicted:q.price*(1+c.move/100)}});
    render();progress(`${MARKET.open?"Prices live":"Last-close prices"} (${Object.keys(p).length}/120) · headlines ${feedsDone}/${FEEDS.length} feeds…`)}
   return p}).catch(()=>null);
- let partialTimer=setTimeout(()=>{if(feedPool.length>=10&&!state.live){const b=buildBoard(feedPool,livePrices);Object.assign(state,b,{updated:new Date(),live:true});render();progress(`${MARKET.open?"Live":"Latest"} (partial): ${b.poolCount} headlines so far · ${feedsDone}/${FEEDS.length} feeds · updating…`)}},4000);
+ let partialTimer=setTimeout(()=>{if(feedPool.length>=10&&feedsDone>=12&&!state.live){const b=buildBoard(feedPool,livePrices);Object.assign(state,b,{updated:new Date(),live:true});render();progress(`${MARKET.open?"Live":"Latest"} (partial): ${b.poolCount} headlines so far · ${feedsDone}/${FEEDS.length} feeds · updating…`)}},4000);
   let feedGate=0;const feedWaiters=[];
  const gatedFetch=async f=>{while(feedGate>=4)await new Promise(r=>feedWaiters.push(r));feedGate++;try{return await fetchFeed(f)}finally{feedGate--;const w=feedWaiters.shift();if(w)w()}};
  const feedPromises=FEEDS.map(f=>gatedFetch(f).then(items=>{feedsDone++;if(items.length){feedsOk++;feedPool.push(...items)}
    progress(`${MARKET.open?"Live":"Latest headlines"} update: ${feedsDone}/${FEEDS.length} feeds checked (${feedsOk} OK, ${feedPool.length} headlines)${livePrices?` · ${Object.keys(livePrices).length}/120 priced`:" · prices loading…"}`);
-   if(feedPool.length>=20){const b=buildBoard(feedPool,livePrices);Object.assign(state,b,{updated:new Date(),live:true});render()}
+   if(feedPool.length>=20&&feedsDone>=12){const b=buildBoard(feedPool,livePrices);Object.assign(state,b,{updated:new Date(),live:true});render()}
   }).catch(()=>{feedsDone++}));
- // Hard deadline: render whatever we have by 25s (partial board shows from 4s), never leave user staring at a spinner.
+ // Hard deadline: render whatever we have by 25s. Calls are only shown once >=12/16 feeds are checked (or at this deadline), so a partial-feed board cannot contradict the settled board.
  await Promise.race([Promise.allSettled([...feedPromises,pricePromise]),new Promise(r=>setTimeout(r,25000))]);
  clearTimeout(partialTimer);
  if(feedPool.length){const b=buildBoard(feedPool,livePrices);Object.assign(state,b,{updated:new Date(),live:true});
